@@ -1,0 +1,54 @@
+use anyhow::Result;
+
+use crate::ctx::Ctx;
+use crate::git::Git;
+use crate::linker::{self, LinkState};
+use crate::ui;
+
+pub fn cmd_status(ctx: &Ctx, fetch: bool) -> Result<u8> {
+    let mut attention = false;
+
+    let items = linker::scan(ctx, &[])?;
+    let ok = items
+        .iter()
+        .filter(|i| matches!(i.state, LinkState::Ok))
+        .count();
+    println!("links: {} managed, {} ok", items.len(), ok);
+    for item in &items {
+        if !matches!(item.state, LinkState::Ok) {
+            attention = true;
+            println!(
+                "  {:<20} {}",
+                linker::state_desc(&item.state),
+                ui::tilde(ctx, &item.home_path)
+            );
+        }
+    }
+
+    let git = Git::new(&ctx.repo);
+    if git.is_repo() {
+        if fetch {
+            git.fetch()?;
+        }
+        let dirty = git.dirty_paths()?.len();
+        if dirty > 0 {
+            attention = true;
+        }
+        let mut line = format!("git: on {}, {} uncommitted change(s)", git.branch()?, dirty);
+        match git.ahead_behind() {
+            Some((ahead, behind)) => {
+                line.push_str(&format!(", ahead {ahead} / behind {behind}"));
+                if ahead + behind > 0 {
+                    attention = true;
+                }
+            }
+            None => line.push_str(", no upstream"),
+        }
+        println!("{line}");
+    } else {
+        println!("git: {} is not a git repository", ctx.repo.display());
+        attention = true;
+    }
+
+    Ok(if attention { 2 } else { 0 })
+}
