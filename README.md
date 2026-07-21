@@ -59,8 +59,37 @@ Exit codes: `0` clean, `1` error, `2` completed but something needs attention
 ├── packages/
 │   └── arch.txt       # one package per line, '#' comments
 ├── backups/           # files displaced by --force land here (gitignored)
+├── .rendered/         # rendered templates, links point here (gitignored)
+├── hamr.vars          # values for template placeholders (gitignored)
 └── README.md
 ```
+
+## Templates (public repo, private values)
+
+Any file under `home/` ending in `.tmpl` is a template: `{{key}}`
+placeholders are filled from `hamr.vars` (a gitignored `key = "value"`
+file at the repo root, tfvars-style), the result is written to the
+gitignored `.rendered/` tree, and $HOME symlinks point at the rendered
+copy. The repo stays public-safe; the values never touch git.
+
+```
+# home/.config/git/config.tmpl
+[user]
+	name = {{git_name}}
+	email = {{git_email}}
+
+# hamr.vars (gitignored)
+git_name = "Ada Lovelace"
+git_email = "ada@example.org"
+```
+
+`hamr link` prompts for any missing vars and saves the answers; with
+`-y` (or no TTY) it fails listing what's needed instead. `hamr status`
+reports templates whose rendered copy is out of date ("stale render"),
+and `link` re-renders them. Anything that isn't a well-formed
+`{{identifier}}` — tmux `#{...}`, shell `${...}`, stray braces — passes
+through untouched. Commit a `hamr.vars.example` so others know what to
+fill in.
 
 ## Design notes
 

@@ -23,6 +23,24 @@ pub fn cmd_status(ctx: &Ctx, fetch: bool) -> Result<u8> {
                 ui::tilde(ctx, &item.home_path)
             );
         }
+        if let Some(render) = &item.render {
+            if !render.missing_vars.is_empty() {
+                attention = true;
+                println!(
+                    "  {:<20} {} (needs: {})",
+                    "missing vars",
+                    ui::tilde(ctx, &item.home_path),
+                    render.missing_vars.join(", ")
+                );
+            } else if render.stale {
+                attention = true;
+                println!(
+                    "  {:<20} {} (run `hamr link`)",
+                    "stale render",
+                    ui::tilde(ctx, &item.home_path)
+                );
+            }
+        }
     }
 
     let git = Git::new(&ctx.repo);

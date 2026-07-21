@@ -167,7 +167,9 @@ fn plan_decision_table() {
     let item = |state: LinkState| linker::LinkItem {
         repo_path: PathBuf::from("/r/home/.x"),
         home_path: PathBuf::from("/h/.x"),
+        link_target: PathBuf::from("/r/home/.x"),
         state,
+        render: None,
     };
     let states = [
         (LinkState::Ok, Action::Noop, Action::Noop),

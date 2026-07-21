@@ -6,5 +6,6 @@ pub mod packages;
 pub mod paths;
 pub mod repo;
 pub mod status;
+pub mod template;
 pub mod timestamp;
 pub mod ui;

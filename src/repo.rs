@@ -44,7 +44,10 @@ fn init_fresh(ctx: &Ctx) -> Result<u8> {
     fs::create_dir_all(ctx.repo_home())
         .with_context(|| format!("creating {}", ctx.repo_home().display()))?;
     fs::create_dir_all(ctx.repo.join("packages"))?;
-    fs::write(ctx.repo.join(".gitignore"), "/backups/\n")?;
+    fs::write(
+        ctx.repo.join(".gitignore"),
+        "/backups/\n/.rendered/\n/hamr.vars\n",
+    )?;
     fs::write(
         ctx.package_file(),
         "# one package per line; '#' starts a comment\n",

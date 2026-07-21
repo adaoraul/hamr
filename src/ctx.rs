@@ -46,6 +46,16 @@ impl Ctx {
         self.repo.join("backups")
     }
 
+    /// Gitignored output tree for rendered templates; $HOME links point here.
+    pub fn rendered_dir(&self) -> PathBuf {
+        self.repo.join(".rendered")
+    }
+
+    /// Gitignored `key = "value"` file feeding `{{placeholders}}` in *.tmpl files.
+    pub fn vars_file(&self) -> PathBuf {
+        self.repo.join("hamr.vars")
+    }
+
     pub fn package_file(&self) -> PathBuf {
         self.repo.join("packages").join("arch.txt")
     }

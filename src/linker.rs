@@ -2,7 +2,7 @@
 //! Also hosts the symlink-centric commands: link, unlink, add, restore.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 use crate::ctx::Ctx;
 use crate::git::Git;
 use crate::paths;
+use crate::template;
 use crate::timestamp;
 use crate::ui;
 
@@ -32,11 +33,25 @@ pub enum LinkState {
     ConflictDir,
 }
 
+/// Render bookkeeping for `*.tmpl` items.
+#[derive(Debug, Clone)]
+pub struct RenderPlan {
+    /// Fully substituted content; `None` while vars are missing.
+    pub content: Option<String>,
+    pub missing_vars: Vec<String>,
+    /// Rendered file absent or out of date vs template+vars.
+    pub stale: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkItem {
     pub repo_path: PathBuf,
     pub home_path: PathBuf,
+    /// What the $HOME symlink must point at: the repo file itself, or the
+    /// rendered copy under .rendered/ for templates.
+    pub link_target: PathBuf,
     pub state: LinkState,
+    pub render: Option<RenderPlan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +61,8 @@ pub enum Action {
     RelinkStale,
     BackupThenLink,
     ReportConflict,
+    /// Link is fine but the rendered file needs (re)writing.
+    Rerender,
 }
 
 #[derive(Debug)]
@@ -74,6 +91,7 @@ pub fn scan(ctx: &Ctx, repo_roots: &[PathBuf]) -> Result<Vec<LinkItem>> {
     } else {
         repo_roots
     };
+    let vars = template::load_vars(ctx)?;
     let mut items = Vec::new();
     for root in roots {
         if fs::symlink_metadata(root).is_err() {
@@ -88,12 +106,37 @@ pub fn scan(ctx: &Ctx, repo_roots: &[PathBuf]) -> Result<Vec<LinkItem>> {
             // .gitkeep markers only exist to keep directories tracked by git.
             if (ft.is_file() || ft.is_symlink()) && entry.file_name() != ".gitkeep" {
                 let repo_path = entry.into_path();
-                let home_path = paths::repo_to_home(ctx, &repo_path)?;
-                let state = classify(ctx, &repo_path, &home_path)?;
+                let (home_path, link_target, render) = if template::is_template(&repo_path) {
+                    let home_path = paths::repo_to_home(ctx, &template::strip_tmpl(&repo_path))?;
+                    let rendered = template::rendered_path(ctx, &repo_path)?;
+                    let src = fs::read_to_string(&repo_path)
+                        .with_context(|| format!("reading template {}", repo_path.display()))?;
+                    let (content, missing_vars) = template::render(&src, &vars);
+                    let (content, stale) = if missing_vars.is_empty() {
+                        let stale = fs::read_to_string(&rendered)
+                            .map(|cur| cur != content)
+                            .unwrap_or(true);
+                        (Some(content), stale)
+                    } else {
+                        (None, false)
+                    };
+                    let plan = RenderPlan {
+                        content,
+                        missing_vars,
+                        stale,
+                    };
+                    (home_path, rendered, Some(plan))
+                } else {
+                    let home_path = paths::repo_to_home(ctx, &repo_path)?;
+                    (home_path, repo_path.clone(), None)
+                };
+                let state = classify(ctx, &link_target, &home_path)?;
                 items.push(LinkItem {
                     repo_path,
                     home_path,
+                    link_target,
                     state,
+                    render,
                 });
             }
         }
@@ -101,7 +144,7 @@ pub fn scan(ctx: &Ctx, repo_roots: &[PathBuf]) -> Result<Vec<LinkItem>> {
     Ok(items)
 }
 
-fn classify(ctx: &Ctx, repo_path: &Path, home_path: &Path) -> Result<LinkState> {
+fn classify(ctx: &Ctx, link_target: &Path, home_path: &Path) -> Result<LinkState> {
     let meta = match fs::symlink_metadata(home_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LinkState::Missing),
@@ -112,9 +155,9 @@ fn classify(ctx: &Ctx, repo_path: &Path, home_path: &Path) -> Result<LinkState> 
     if meta.file_type().is_symlink() {
         let target = fs::read_link(home_path)
             .with_context(|| format!("reading link {}", home_path.display()))?;
-        if target == repo_path {
+        if target == link_target {
             Ok(LinkState::Ok)
-        } else if target.starts_with(ctx.repo_home()) {
+        } else if target.starts_with(ctx.repo_home()) || target.starts_with(ctx.rendered_dir()) {
             Ok(LinkState::StaleManaged(target))
         } else {
             Ok(LinkState::WrongSymlink(target))
@@ -131,7 +174,9 @@ pub fn plan(items: Vec<LinkItem>, force: bool) -> Vec<Planned> {
     items
         .into_iter()
         .map(|item| {
+            let render_stale = item.render.as_ref().is_some_and(|r| r.stale);
             let action = match item.state {
+                LinkState::Ok if render_stale => Action::Rerender,
                 LinkState::Ok => Action::Noop,
                 LinkState::Missing => Action::CreateLink,
                 LinkState::StaleManaged(_) => Action::RelinkStale,
@@ -154,8 +199,34 @@ pub struct ApplyReport {
     pub relinked: usize,
     pub unchanged: usize,
     pub backed_up: usize,
+    pub rendered: usize,
     pub backup_dir: Option<PathBuf>,
     pub conflicts: Vec<LinkItem>,
+}
+
+/// Write a template's rendered output when it is missing or stale.
+fn write_render(ctx: &Ctx, item: &LinkItem) -> Result<bool> {
+    let Some(render) = &item.render else {
+        return Ok(false);
+    };
+    if !render.stale {
+        return Ok(false);
+    }
+    let Some(content) = &render.content else {
+        bail!(
+            "template {} has unresolved vars: {}",
+            item.repo_path.display(),
+            render.missing_vars.join(", ")
+        );
+    };
+    if !ctx.dry_run {
+        if let Some(parent) = item.link_target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        fs::write(&item.link_target, content)
+            .with_context(|| format!("writing {}", item.link_target.display()))?;
+    }
+    Ok(true)
 }
 
 /// Execute a plan. In dry-run mode prints what would happen and touches nothing.
@@ -165,12 +236,20 @@ pub fn apply(ctx: &Ctx, planned: &[Planned]) -> Result<ApplyReport> {
     for p in planned {
         let item = &p.item;
         let shown = ui::tilde(ctx, &item.home_path);
+        // Rendered content must exist before any link points at it.
+        if !matches!(p.action, Action::Noop | Action::ReportConflict) {
+            write_render(ctx, item)?;
+        }
         match p.action {
             Action::Noop => report.unchanged += 1,
             Action::ReportConflict => report.conflicts.push(item.clone()),
+            Action::Rerender => {
+                println!("{would}rerender {shown}");
+                report.rendered += 1;
+            }
             Action::CreateLink => {
                 if !ctx.dry_run {
-                    make_link(&item.repo_path, &item.home_path)?;
+                    make_link(&item.link_target, &item.home_path)?;
                 }
                 println!("{would}link {shown}");
                 report.created += 1;
@@ -179,7 +258,7 @@ pub fn apply(ctx: &Ctx, planned: &[Planned]) -> Result<ApplyReport> {
                 if !ctx.dry_run {
                     fs::remove_file(&item.home_path)
                         .with_context(|| format!("removing stale link {shown}"))?;
-                    make_link(&item.repo_path, &item.home_path)?;
+                    make_link(&item.link_target, &item.home_path)?;
                 }
                 println!("{would}relink {shown}");
                 report.relinked += 1;
@@ -199,7 +278,7 @@ pub fn apply(ctx: &Ctx, planned: &[Planned]) -> Result<ApplyReport> {
                         .strip_prefix(&ctx.home)
                         .unwrap_or(&item.home_path);
                     move_path(&item.home_path, &backup_root.join(rel))?;
-                    make_link(&item.repo_path, &item.home_path)?;
+                    make_link(&item.link_target, &item.home_path)?;
                 }
                 println!("{would}back up and link {shown}");
                 report.backed_up += 1;
@@ -267,6 +346,14 @@ fn resolve_repo_roots(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<Vec<PathBuf>>
                 paths::home_to_repo(ctx, &abs)?
             };
             if fs::symlink_metadata(&repo_path).is_err() {
+                // A home-side path may be served by a template: try `<path>.tmpl`.
+                let mut tmpl = repo_path.clone().into_os_string();
+                tmpl.push(".");
+                tmpl.push(template::TMPL_EXT);
+                let tmpl = PathBuf::from(tmpl);
+                if fs::symlink_metadata(&tmpl).is_ok() {
+                    return Ok(tmpl);
+                }
                 bail!(
                     "{} is not managed (nothing at {})",
                     p.display(),
@@ -280,9 +367,14 @@ fn resolve_repo_roots(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<Vec<PathBuf>>
 
 fn print_report(ctx: &Ctx, report: &ApplyReport) {
     let would = if ctx.dry_run { " (dry run)" } else { "" };
+    let rendered = if report.rendered > 0 {
+        format!(", {} rerendered", report.rendered)
+    } else {
+        String::new()
+    };
     println!(
-        "{} linked, {} relinked, {} backed up, {} unchanged{}",
-        report.created, report.relinked, report.backed_up, report.unchanged, would
+        "{} linked, {} relinked, {} backed up, {} unchanged{}{}",
+        report.created, report.relinked, report.backed_up, report.unchanged, rendered, would
     );
     if let Some(dir) = &report.backup_dir {
         println!("backups saved to {}", dir.display());
@@ -302,9 +394,71 @@ fn print_report(ctx: &Ctx, report: &ApplyReport) {
     }
 }
 
+/// Collect vars referenced by templates but absent from hamr.vars; prompt for
+/// them tfvars-style (answers are saved) or fail loudly when non-interactive.
+fn ensure_vars(ctx: &Ctx, items: &[LinkItem]) -> Result<bool> {
+    let missing: std::collections::BTreeSet<String> = items
+        .iter()
+        .filter_map(|i| i.render.as_ref())
+        .flat_map(|r| r.missing_vars.iter().cloned())
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let listed = missing.iter().cloned().collect::<Vec<_>>().join(", ");
+    if ctx.dry_run {
+        println!("would prompt for missing template vars: {listed}");
+        return Ok(false);
+    }
+    if ctx.assume_yes || !std::io::stdin().is_terminal() {
+        bail!(
+            "missing template vars: {listed}\nadd them to {} as `key = \"value\"` lines",
+            ctx.vars_file().display()
+        );
+    }
+    println!(
+        "templates need values (saved to {}):",
+        ctx.vars_file().display()
+    );
+    let mut new = std::collections::BTreeMap::new();
+    for key in &missing {
+        new.insert(key.clone(), ui::prompt_line(&format!("  {key} = "))?);
+    }
+    template::append_vars(ctx, &new)?;
+    Ok(true)
+}
+
+/// Drop rendered files whose template no longer exists, so retired secrets
+/// don't linger in .rendered/.
+fn prune_renders(ctx: &Ctx) {
+    let dir = ctx.rendered_dir();
+    if !dir.is_dir() || ctx.dry_run {
+        return;
+    }
+    for entry in WalkDir::new(&dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&dir) else {
+            continue;
+        };
+        let mut tmpl = ctx.repo_home().join(rel).into_os_string();
+        tmpl.push(".");
+        tmpl.push(template::TMPL_EXT);
+        if fs::symlink_metadata(PathBuf::from(tmpl)).is_err() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    remove_empty_dirs(&dir);
+}
+
 pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
     let roots = resolve_repo_roots(ctx, user_paths)?;
-    let items = scan(ctx, &roots)?;
+    let mut items = scan(ctx, &roots)?;
+    if ensure_vars(ctx, &items)? {
+        // Vars were just collected; renders must be recomputed.
+        items = scan(ctx, &roots)?;
+    }
     let planned = plan(items, force);
 
     let backups: Vec<&Planned> = planned
@@ -329,6 +483,7 @@ pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
     }
 
     let report = apply(ctx, &planned)?;
+    prune_renders(ctx);
     print_report(ctx, &report);
     Ok(if report.conflicts.is_empty() { 0 } else { 2 })
 }
@@ -435,7 +590,25 @@ pub fn cmd_restore(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
                         fs::remove_file(&item.home_path)
                             .with_context(|| format!("removing link {shown}"))?;
                     }
-                    move_path(&item.repo_path, &item.home_path)?;
+                    match &item.render {
+                        // Templates: materialize the rendered content as a real
+                        // file; the placeholder source leaves the repo with it.
+                        Some(render) => {
+                            let Some(content) = &render.content else {
+                                bail!(
+                                    "cannot restore {shown}: unresolved vars: {}",
+                                    render.missing_vars.join(", ")
+                                );
+                            };
+                            if let Some(parent) = item.home_path.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::write(&item.home_path, content)?;
+                            fs::remove_file(&item.repo_path)?;
+                            let _ = fs::remove_file(&item.link_target);
+                        }
+                        None => move_path(&item.repo_path, &item.home_path)?,
+                    }
                     println!("restored {shown}");
                 }
                 _ => {

@@ -34,7 +34,7 @@ fn init_add_link_status_happy_path() {
     assert!(repo.join("packages/arch.txt").is_file());
     assert_eq!(
         fs::read_to_string(repo.join(".gitignore")).unwrap(),
-        "/backups/\n"
+        "/backups/\n/.rendered/\n/hamr.vars\n"
     );
 
     // Second init is an idempotent no-op.
