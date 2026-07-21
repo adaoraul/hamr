@@ -1,5 +1,7 @@
 # hamr
 
+[![CI](https://github.com/adaoraul/hamr/actions/workflows/ci.yml/badge.svg)](https://github.com/adaoraul/hamr/actions/workflows/ci.yml)
+
 A simple stow-style dotfiles manager in Rust. Your dotfiles live in a git
 repository whose `home/` directory mirrors `$HOME`; hamr symlinks them into
 place. Because your live configs *are* the repo checkout, syncing is just
@@ -11,6 +13,8 @@ text list (Arch/CachyOS first: paru → yay → pacman).
 ```sh
 cargo install --path .
 ```
+
+Or grab a prebuilt Linux x86_64 binary from the [latest release](https://github.com/adaoraul/hamr/releases/latest).
 
 ## Quick start
 
