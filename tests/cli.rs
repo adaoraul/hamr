@@ -47,11 +47,7 @@ fn init_add_link_status_happy_path() {
     // Add a file; it becomes a link, the content lands in the repo.
     let file = home.join(".testrc");
     fs::write(&file, "value = 1\n").unwrap();
-    hamr(&home, &repo)
-        .arg("add")
-        .arg(&file)
-        .assert()
-        .success();
+    hamr(&home, &repo).arg("add").arg(&file).assert().success();
     assert!(
         fs::symlink_metadata(&file)
             .unwrap()
