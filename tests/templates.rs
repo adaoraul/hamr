@@ -10,7 +10,12 @@ use tempfile::TempDir;
 
 fn hamr(home: &Path, repo: &Path) -> Command {
     let mut cmd = Command::cargo_bin("hamr").unwrap();
-    cmd.env("HOME", home).arg("--repo").arg(repo).arg("-y");
+    cmd.env("HOME", home)
+        .env_remove("HAMR_REPO")
+        .env_remove("HAMR_PROFILE")
+        .arg("--repo")
+        .arg(repo)
+        .arg("-y");
     cmd
 }
 

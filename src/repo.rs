@@ -8,12 +8,61 @@ use anyhow::{Context, Result, bail};
 use crate::ctx::Ctx;
 use crate::git::Git;
 use crate::linker;
+use crate::overlay;
 use crate::packages;
 use crate::timestamp;
 use crate::ui;
 
+/// Entries `.gitignore` must carry. `/hamr.profile` names the machine-local
+/// tag pins, which must never reach another machine.
+const IGNORE_ENTRIES: [&str; 4] = ["/backups/", "/.rendered/", "/hamr.vars", "/hamr.profile"];
+
+/// A repo may consist only of overlays — mid-migration, or by design once
+/// everything has been split per machine.
+fn has_home_tree(repo: &Path) -> bool {
+    if repo.join("home").is_dir() {
+        return true;
+    }
+    fs::read_dir(repo).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("home.") && e.path().is_dir())
+    })
+}
+
 fn is_hamr_repo(repo: &Path) -> bool {
-    repo.join(".git").exists() && repo.join("home").is_dir()
+    repo.join(".git").exists() && has_home_tree(repo)
+}
+
+/// Append any ignore entries the repo is missing.
+///
+/// `init` runs exactly once, so a repo created before an entry existed would
+/// never gain it — and then `sync`'s `git add -A` would happily commit this
+/// machine's `hamr.profile` and push its local tags to every other machine.
+pub fn ensure_gitignore(ctx: &Ctx) -> Result<()> {
+    let path = ctx.repo.join(".gitignore");
+    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    let missing: Vec<&str> = IGNORE_ENTRIES
+        .iter()
+        .copied()
+        .filter(|e| !content.lines().any(|l| l.trim() == *e))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if ctx.dry_run {
+        println!("would add to .gitignore: {}", missing.join(" "));
+        return Ok(());
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    for entry in &missing {
+        content.push_str(entry);
+        content.push('\n');
+    }
+    fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    println!("added {} to .gitignore", missing.join(", "));
+    Ok(())
 }
 
 pub fn cmd_init(ctx: &Ctx, remote: Option<&str>) -> Result<u8> {
@@ -45,7 +94,7 @@ fn init_fresh(ctx: &Ctx) -> Result<u8> {
         .with_context(|| format!("creating {}", ctx.repo_home().display()))?;
     fs::write(
         ctx.repo.join(".gitignore"),
-        "/backups/\n/.rendered/\n/hamr.vars\n",
+        format!("{}\n", IGNORE_ENTRIES.join("\n")),
     )?;
     fs::write(
         ctx.package_file(),
@@ -72,24 +121,26 @@ fn init_from_remote(ctx: &Ctx, url: &str) -> Result<u8> {
         return Ok(0);
     }
     Git::clone(url, &ctx.repo)?;
-    if !ctx.repo_home().is_dir() {
+    if !has_home_tree(&ctx.repo) {
         bail!(
-            "cloned repo has no home/ directory — {} doesn't look like a hamr repo",
-            url
+            "cloned repo has no home/ or home.<tag>/ directory — {} doesn't look like a hamr repo\n\
+             (the clone is at {}; remove it before retrying)",
+            url,
+            ctx.repo.display()
         );
     }
     println!("cloned {url} to {}", ctx.repo.display());
+    // The clone may predate an ignore entry; without this its first sync would
+    // commit this machine's local profile.
+    ensure_gitignore(ctx)?;
     // Link everything in safe mode; conflicts are reported, never overwritten.
     linker::cmd_link(ctx, &[], false)
 }
 
+/// For commit messages only. The real detection lives in `overlay`, which is
+/// cross-platform; this just supplies a label when even that comes up empty.
 fn hostname() -> String {
-    fs::read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "unknown-host".into())
+    overlay::hostname().unwrap_or_else(|| "unknown-host".into())
 }
 
 pub fn cmd_sync(ctx: &Ctx, no_commit: bool, no_push: bool, with_packages: bool) -> Result<u8> {
@@ -100,6 +151,10 @@ pub fn cmd_sync(ctx: &Ctx, no_commit: bool, no_push: bool, with_packages: bool) 
             ctx.repo.display()
         );
     }
+
+    // Before anything is staged: `git add -A` would otherwise sweep up this
+    // machine's gitignored local state and push it to every other machine.
+    ensure_gitignore(ctx)?;
 
     // 1. Commit local changes.
     let dirty = git.dirty_paths()?;

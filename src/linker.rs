@@ -1,6 +1,9 @@
 //! The core engine: scan the repo's home/ tree, plan actions, apply them.
 //! Also hosts the symlink-centric commands: link, unlink, add, restore.
 
+use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::symlink;
@@ -45,6 +48,7 @@ pub struct RenderPlan {
 
 #[derive(Debug, Clone)]
 pub struct LinkItem {
+    /// The winning repo file for this destination.
     pub repo_path: PathBuf,
     pub home_path: PathBuf,
     /// What the $HOME symlink must point at: the repo file itself, or the
@@ -52,6 +56,19 @@ pub struct LinkItem {
     pub link_target: PathBuf,
     pub state: LinkState,
     pub render: Option<RenderPlan>,
+    /// Which overlay the winner came from; `None` is the shared `home/` base.
+    pub tag: Option<String>,
+    /// Same destination provided by less specific active layers, most
+    /// specific first. Always empty in a repo with no overlays.
+    pub shadowed: Vec<PathBuf>,
+}
+
+/// One repo file competing for a $HOME destination during overlay resolution.
+#[derive(Debug, Clone)]
+struct Candidate {
+    repo_path: PathBuf,
+    rank: usize,
+    tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,66 +99,158 @@ pub fn state_desc(state: &LinkState) -> String {
     }
 }
 
-/// Walk the given repo-side roots (empty slice = the whole home/ tree) and
-/// classify every file's $HOME target.
-pub fn scan(ctx: &Ctx, repo_roots: &[PathBuf]) -> Result<Vec<LinkItem>> {
-    let default_root = [ctx.repo_home()];
-    let roots: &[PathBuf] = if repo_roots.is_empty() {
-        &default_root
-    } else {
-        repo_roots
-    };
-    let vars = template::load_vars(ctx)?;
-    let mut items = Vec::new();
-    for root in roots {
-        if fs::symlink_metadata(root).is_err() {
-            bail!(
-                "{} does not exist — is the repo initialized? (run `hamr init`)",
-                root.display()
-            );
+/// Walk every active layer and resolve overlay precedence into one candidate
+/// per $HOME destination.
+///
+/// Keyed on the destination rather than the repo-relative path, because
+/// `home/x.tmpl` and `home.macos/x` have different names in the repo but the
+/// same target — keying on anything else lets both of them win, and two items
+/// sharing a `home_path` is the single most destructive state this engine can
+/// reach (they fight over the link forever, overwrite each other's renders,
+/// and collide in the backup directory).
+fn resolve_candidates(ctx: &Ctx) -> Result<BTreeMap<PathBuf, (Candidate, Vec<Candidate>)>> {
+    let mut winners: BTreeMap<PathBuf, (Candidate, Vec<Candidate>)> = BTreeMap::new();
+    for layer in ctx.overlays.active() {
+        if fs::symlink_metadata(&layer.root).is_err() {
+            if layer.tag.is_none() {
+                bail!(
+                    "{} does not exist — is the repo initialized? (run `hamr init`)",
+                    layer.root.display()
+                );
+            }
+            // An active tag with no directory just contributes nothing; most
+            // machines never create a `home.<hostname>/`.
+            continue;
         }
-        for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
-            let entry = entry.with_context(|| format!("walking {}", root.display()))?;
+        for entry in WalkDir::new(&layer.root)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = entry.with_context(|| format!("walking {}", layer.root.display()))?;
             let ft = entry.file_type();
             // .gitkeep markers only exist to keep directories tracked by git.
-            if (ft.is_file() || ft.is_symlink()) && entry.file_name() != ".gitkeep" {
-                let repo_path = entry.into_path();
-                let (home_path, link_target, render) = if template::is_template(&repo_path) {
-                    let home_path = paths::repo_to_home(ctx, &template::strip_tmpl(&repo_path))?;
-                    let rendered = template::rendered_path(ctx, &repo_path)?;
-                    let src = fs::read_to_string(&repo_path)
-                        .with_context(|| format!("reading template {}", repo_path.display()))?;
-                    let (content, missing_vars) = template::render(&src, &vars);
-                    let (content, stale) = if missing_vars.is_empty() {
-                        let stale = fs::read_to_string(&rendered)
-                            .map(|cur| cur != content)
-                            .unwrap_or(true);
-                        (Some(content), stale)
-                    } else {
-                        (None, false)
-                    };
-                    let plan = RenderPlan {
-                        content,
-                        missing_vars,
-                        stale,
-                    };
-                    (home_path, rendered, Some(plan))
-                } else {
-                    let home_path = paths::repo_to_home(ctx, &repo_path)?;
-                    (home_path, repo_path.clone(), None)
-                };
-                let state = classify(ctx, &link_target, &home_path)?;
-                items.push(LinkItem {
-                    repo_path,
-                    home_path,
-                    link_target,
-                    state,
-                    render,
-                });
+            if !((ft.is_file() || ft.is_symlink()) && entry.file_name() != ".gitkeep") {
+                continue;
+            }
+            let repo_path = entry.into_path();
+            let home_path = paths::repo_to_home_target(ctx, &repo_path)?;
+            let cand = Candidate {
+                repo_path,
+                rank: layer.rank,
+                tag: layer.tag.clone(),
+            };
+            match winners.entry(home_path) {
+                Entry::Vacant(v) => {
+                    v.insert((cand, Vec::new()));
+                }
+                Entry::Occupied(mut o) => {
+                    let shown = ui::tilde(ctx, o.key());
+                    let slot = o.get_mut();
+                    match cand.rank.cmp(&slot.0.rank) {
+                        Ordering::Greater => {
+                            let prev = std::mem::replace(&mut slot.0, cand);
+                            slot.1.insert(0, prev);
+                        }
+                        Ordering::Less => slot.1.push(cand),
+                        // Same layer (or two equally specific ones) claiming
+                        // one destination — e.g. `x` beside `x.tmpl`. There is
+                        // no principled winner, so say so instead of picking.
+                        Ordering::Equal => bail!(
+                            "{shown} is provided twice at the same precedence:\n  {}\n  {}\n\
+                             remove one, or move it into a more specific overlay",
+                            slot.0.repo_path.display(),
+                            cand.repo_path.display(),
+                        ),
+                    }
+                }
             }
         }
     }
+    Ok(winners)
+}
+
+/// Every managed $HOME path on this machine, with its link state.
+pub fn scan_all(ctx: &Ctx) -> Result<Vec<LinkItem>> {
+    let vars = template::load_vars(ctx)?;
+    let winners = resolve_candidates(ctx)?;
+    let mut items = Vec::with_capacity(winners.len());
+    for (home_path, (win, shadowed)) in winners {
+        let (link_target, render) = if template::is_template(&win.repo_path) {
+            let rendered = template::rendered_path(ctx, &home_path)?;
+            let src = fs::read_to_string(&win.repo_path)
+                .with_context(|| format!("reading template {}", win.repo_path.display()))?;
+            let (content, missing_vars) = template::render(&src, &vars);
+            let (content, stale) = if missing_vars.is_empty() {
+                let stale = fs::read_to_string(&rendered)
+                    .map(|cur| cur != content)
+                    .unwrap_or(true);
+                (Some(content), stale)
+            } else {
+                (None, false)
+            };
+            (
+                rendered,
+                Some(RenderPlan {
+                    content,
+                    missing_vars,
+                    stale,
+                }),
+            )
+        } else {
+            (win.repo_path.clone(), None)
+        };
+        let state = classify(ctx, &link_target, &home_path)?;
+        items.push(LinkItem {
+            repo_path: win.repo_path,
+            home_path,
+            link_target,
+            state,
+            render,
+            tag: win.tag,
+            shadowed: shadowed.into_iter().map(|c| c.repo_path).collect(),
+        });
+    }
     Ok(items)
+}
+
+/// Narrow a scan to the paths the user named. Each may be given either as its
+/// $HOME path or as a path inside any layer root.
+fn select(ctx: &Ctx, items: Vec<LinkItem>, user_paths: &[PathBuf]) -> Result<Vec<LinkItem>> {
+    let mut wanted = Vec::with_capacity(user_paths.len());
+    for p in user_paths {
+        let abs = paths::absolutize(p)?;
+        wanted.push(if paths::is_managed_target(ctx, &abs) {
+            paths::repo_to_home_target(ctx, &abs)?
+        } else {
+            abs
+        });
+    }
+    // `starts_with` matches whole components, so `~/.config/fish` never
+    // selects `~/.config/fishy`.
+    for w in &wanted {
+        if !items.iter().any(|i| i.home_path.starts_with(w)) {
+            bail!("{} is not managed", ui::tilde(ctx, w));
+        }
+    }
+    Ok(items
+        .into_iter()
+        .filter(|i| wanted.iter().any(|w| i.home_path.starts_with(w)))
+        .collect())
+}
+
+/// The single funnel every command goes through. An empty `user_paths` means
+/// everything.
+///
+/// Note this takes *user* paths, not repo roots: under overlays a destination's
+/// winner cannot be decided from one root, so resolution always considers every
+/// active layer and narrowing happens afterwards.
+pub fn scan(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<Vec<LinkItem>> {
+    let all = scan_all(ctx)?;
+    if user_paths.is_empty() {
+        Ok(all)
+    } else {
+        select(ctx, all, user_paths)
+    }
 }
 
 fn classify(ctx: &Ctx, link_target: &Path, home_path: &Path) -> Result<LinkState> {
@@ -157,7 +266,7 @@ fn classify(ctx: &Ctx, link_target: &Path, home_path: &Path) -> Result<LinkState
             .with_context(|| format!("reading link {}", home_path.display()))?;
         if target == link_target {
             Ok(LinkState::Ok)
-        } else if target.starts_with(ctx.repo_home()) || target.starts_with(ctx.rendered_dir()) {
+        } else if paths::is_managed_target(ctx, &target) {
             Ok(LinkState::StaleManaged(target))
         } else {
             Ok(LinkState::WrongSymlink(target))
@@ -333,38 +442,6 @@ fn copy_recursive(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Map user-supplied paths (home-side or repo-side) to repo-side roots that
-/// must already exist in the repo.
-fn resolve_repo_roots(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    user_paths
-        .iter()
-        .map(|p| {
-            let abs = paths::absolutize(p)?;
-            let repo_path = if abs.starts_with(ctx.repo_home()) {
-                abs
-            } else {
-                paths::home_to_repo(ctx, &abs)?
-            };
-            if fs::symlink_metadata(&repo_path).is_err() {
-                // A home-side path may be served by a template: try `<path>.tmpl`.
-                let mut tmpl = repo_path.clone().into_os_string();
-                tmpl.push(".");
-                tmpl.push(template::TMPL_EXT);
-                let tmpl = PathBuf::from(tmpl);
-                if fs::symlink_metadata(&tmpl).is_ok() {
-                    return Ok(tmpl);
-                }
-                bail!(
-                    "{} is not managed (nothing at {})",
-                    p.display(),
-                    repo_path.display()
-                );
-            }
-            Ok(repo_path)
-        })
-        .collect()
-}
-
 fn print_report(ctx: &Ctx, report: &ApplyReport) {
     let would = if ctx.dry_run { " (dry run)" } else { "" };
     let rendered = if report.rendered > 0 {
@@ -428,37 +505,57 @@ fn ensure_vars(ctx: &Ctx, items: &[LinkItem]) -> Result<bool> {
     Ok(true)
 }
 
-/// Drop rendered files whose template no longer exists, so retired secrets
-/// don't linger in .rendered/.
-fn prune_renders(ctx: &Ctx) {
+/// Drop rendered files that no longer back a live template, so retired
+/// secrets don't linger in .rendered/.
+///
+/// `live` must come from an **unrestricted** scan. Built from a narrowed one,
+/// `hamr link ~/.zshrc` would delete every other rendered file on the machine.
+///
+/// Driving this from the live set rather than reverse-mapping each rendered
+/// file back to a `.tmpl` also catches the case overlays introduce: a plain
+/// `home.macos/.zshrc` shadowing `home/.zshrc.tmpl` leaves the old render
+/// referenced by nothing, even though a template for that path still exists.
+fn prune_renders(ctx: &Ctx, live: &BTreeSet<PathBuf>) {
     let dir = ctx.rendered_dir();
     if !dir.is_dir() || ctx.dry_run {
         return;
     }
     for entry in WalkDir::new(&dir).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(&dir) else {
-            continue;
-        };
-        let mut tmpl = ctx.repo_home().join(rel).into_os_string();
-        tmpl.push(".");
-        tmpl.push(template::TMPL_EXT);
-        if fs::symlink_metadata(PathBuf::from(tmpl)).is_err() {
+        if entry.file_type().is_file() && !live.contains(entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
     remove_empty_dirs(&dir);
 }
 
+/// Rendered files that are still referenced. Keyed on `render.is_some()`, not
+/// on content: a template whose vars are missing has no content yet but is
+/// still live, and deleting its render would be wrong.
+fn live_renders(items: &[LinkItem]) -> BTreeSet<PathBuf> {
+    items
+        .iter()
+        .filter(|i| i.render.is_some())
+        .map(|i| i.link_target.clone())
+        .collect()
+}
+
 pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
-    let roots = resolve_repo_roots(ctx, user_paths)?;
-    let mut items = scan(ctx, &roots)?;
-    if ensure_vars(ctx, &items)? {
-        // Vars were just collected; renders must be recomputed.
-        items = scan(ctx, &roots)?;
+    if let Some(line) = crate::profile::summary_line(ctx) {
+        println!("{line}");
     }
+    let mut all = scan_all(ctx)?;
+    if ensure_vars(ctx, &all)? {
+        // Vars were just collected; renders must be recomputed.
+        all = scan_all(ctx)?;
+    }
+    // Built before narrowing: pruning against a filtered set would delete
+    // every rendered file the user didn't happen to name.
+    let live = live_renders(&all);
+    let items = if user_paths.is_empty() {
+        all.clone()
+    } else {
+        select(ctx, all.clone(), user_paths)?
+    };
     let planned = plan(items, force);
 
     let backups: Vec<&Planned> = planned
@@ -483,14 +580,19 @@ pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
     }
 
     let report = apply(ctx, &planned)?;
-    prune_renders(ctx);
+    prune_renders(ctx, &live);
     print_report(ctx, &report);
+
     Ok(if report.conflicts.is_empty() { 0 } else { 2 })
 }
 
 pub fn cmd_unlink(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
-    let roots = resolve_repo_roots(ctx, user_paths)?;
-    let items = scan(ctx, &roots)?;
+    let all = scan_all(ctx)?;
+    let items = if user_paths.is_empty() {
+        all.clone()
+    } else {
+        select(ctx, all.clone(), user_paths)?
+    };
     let would = if ctx.dry_run { "would " } else { "" };
     let mut removed = 0usize;
     for item in &items {
@@ -505,51 +607,112 @@ pub fn cmd_unlink(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
     }
     println!(
         "{removed} link(s) removed; files remain in {}",
-        ctx.repo_home().display()
+        ctx.repo.display()
     );
     Ok(0)
 }
 
-pub fn cmd_add(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
+pub fn cmd_add(ctx: &Ctx, user_paths: &[PathBuf], for_tag: Option<&str>) -> Result<u8> {
     if !ctx.repo_home().is_dir() {
         bail!(
             "{} does not exist — run `hamr init` first",
             ctx.repo_home().display()
         );
     }
+    // Adding into an overlay that isn't active here would move the file out of
+    // $HOME and then link nothing back, because the scan would never see it.
+    // Refuse rather than quietly leave the user without their config.
+    let root = match for_tag {
+        Some(tag) => {
+            if !ctx.overlays.is_active(tag) {
+                bail!(
+                    "tag {tag:?} is not active on this machine, so a file added to home.{tag}/ \
+                     could not be linked back\nactivate it first: hamr profile --add {tag}"
+                );
+            }
+            ctx.overlay_dir(tag)
+        }
+        None => ctx.repo_home(),
+    };
     let git = Git::new(&ctx.repo);
     for p in user_paths {
         let abs = paths::absolutize(p)?;
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             bail!("{} does not exist", abs.display());
         };
-        if meta.file_type().is_symlink() {
+        let managed_link = meta.file_type().is_symlink() && {
             let target = fs::read_link(&abs)?;
-            if target.starts_with(ctx.repo_home()) {
-                println!("{} is already managed — skipping", ui::tilde(ctx, &abs));
-                continue;
+            if !paths::is_managed_target(ctx, &target) {
+                bail!(
+                    "{} is a symlink (to {}); refusing to add it",
+                    abs.display(),
+                    target.display()
+                );
             }
-            bail!(
-                "{} is a symlink (to {}); refusing to add it",
-                abs.display(),
-                target.display()
-            );
+            true
+        };
+        // Already managed with no overlay named: nothing to do. Checked before
+        // the existence test below, because the repo copy already being there
+        // is exactly what "already managed" means.
+        if managed_link && for_tag.is_none() {
+            println!("{} is already managed — skipping", ui::tilde(ctx, &abs));
+            continue;
         }
-        let repo_path = paths::home_to_repo(ctx, &abs)?;
+        let repo_path = paths::home_to_repo(ctx, &root, &abs)?;
         if fs::symlink_metadata(&repo_path).is_ok() {
             bail!("{} already exists in the repo", repo_path.display());
         }
-        if ctx.dry_run {
-            println!(
-                "would move {} to {} and link it back",
-                ui::tilde(ctx, &abs),
-                repo_path.display()
-            );
-            continue;
+        // Another layer serving the same destination is legitimate — that is
+        // what an override is — but it must not be a surprise, since whichever
+        // layer is more specific will win on machines where both apply.
+        for layer in ctx.overlays.all() {
+            if layer.root == root {
+                continue;
+            }
+            let other = paths::home_to_repo(ctx, &layer.root, &abs)?;
+            let mut tmpl = other.clone().into_os_string();
+            tmpl.push(".");
+            tmpl.push(template::TMPL_EXT);
+            if fs::symlink_metadata(&other).is_ok() || fs::symlink_metadata(&tmpl).is_ok() {
+                println!(
+                    "note: {} is also provided by {}",
+                    ui::tilde(ctx, &abs),
+                    layer.label()
+                );
+            }
         }
-        move_path(&abs, &repo_path)?;
-        // Relink just this subtree; every target is now Missing, so no conflicts.
-        let items = scan(ctx, std::slice::from_ref(&repo_path))?;
+        if managed_link {
+            // Already managed and an overlay was named: this is how you
+            // specialize a shared file. Copy the currently-winning content in
+            // and let resolution promote it; the base copy stays put.
+            let tag = for_tag.unwrap_or_default();
+            if ctx.dry_run {
+                println!(
+                    "would copy {} into home.{tag}/ as an override",
+                    ui::tilde(ctx, &abs)
+                );
+                continue;
+            }
+            if let Some(parent) = repo_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&abs, &repo_path)
+                .with_context(|| format!("copying {} to {}", abs.display(), repo_path.display()))?;
+        } else {
+            if ctx.dry_run {
+                println!(
+                    "would move {} to {} and link it back",
+                    ui::tilde(ctx, &abs),
+                    repo_path.display()
+                );
+                continue;
+            }
+            move_path(&abs, &repo_path)?;
+        }
+        // Relink just this path. Pass the home-side path: a repo-side one
+        // would still work, but an empty slice would try to link the whole
+        // repo mid-add, conflicts and all.
+        let items = scan(ctx, std::slice::from_ref(&abs))?;
         apply(ctx, &plan(items, false))?;
         if git.is_repo() {
             git.add_path(&repo_path)?;
@@ -565,79 +728,106 @@ pub fn cmd_add(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
 }
 
 pub fn cmd_restore(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
-    let roots = resolve_repo_roots(ctx, user_paths)?;
+    let items = scan(ctx, user_paths)?;
     println!(
         "restore moves these back into $HOME as regular files and removes them from the repo:"
     );
-    for root in &roots {
-        println!("  {}", ui::tilde(ctx, &paths::repo_to_home(ctx, root)?));
+    for item in &items {
+        println!("  {}", ui::tilde(ctx, &item.home_path));
     }
     if !ctx.dry_run && !ui::confirm(ctx, "continue?")? {
         bail!("aborted");
     }
     let git = Git::new(&ctx.repo);
-    for root in &roots {
-        let items = scan(ctx, std::slice::from_ref(root))?;
-        for item in &items {
-            let shown = ui::tilde(ctx, &item.home_path);
-            match item.state {
-                LinkState::Ok | LinkState::StaleManaged(_) | LinkState::Missing => {
-                    if ctx.dry_run {
-                        println!("would restore {shown}");
-                        continue;
-                    }
-                    if !matches!(item.state, LinkState::Missing) {
-                        fs::remove_file(&item.home_path)
-                            .with_context(|| format!("removing link {shown}"))?;
-                    }
-                    match &item.render {
-                        // Templates: materialize the rendered content as a real
-                        // file; the placeholder source leaves the repo with it.
-                        Some(render) => {
-                            let Some(content) = &render.content else {
-                                bail!(
-                                    "cannot restore {shown}: unresolved vars: {}",
-                                    render.missing_vars.join(", ")
-                                );
-                            };
-                            if let Some(parent) = item.home_path.parent() {
-                                fs::create_dir_all(parent)?;
-                            }
-                            fs::write(&item.home_path, content)?;
-                            fs::remove_file(&item.repo_path)?;
-                            let _ = fs::remove_file(&item.link_target);
+    let mut touched: Vec<PathBuf> = Vec::new();
+    for item in &items {
+        let shown = ui::tilde(ctx, &item.home_path);
+        match item.state {
+            LinkState::Ok | LinkState::StaleManaged(_) | LinkState::Missing => {
+                if ctx.dry_run {
+                    println!("would restore {shown}");
+                    continue;
+                }
+                if !matches!(item.state, LinkState::Missing) {
+                    fs::remove_file(&item.home_path)
+                        .with_context(|| format!("removing link {shown}"))?;
+                }
+                match &item.render {
+                    // Templates: materialize the rendered content as a real
+                    // file; the placeholder source leaves the repo with it.
+                    Some(render) => {
+                        let Some(content) = &render.content else {
+                            bail!(
+                                "cannot restore {shown}: unresolved vars: {}",
+                                render.missing_vars.join(", ")
+                            );
+                        };
+                        if let Some(parent) = item.home_path.parent() {
+                            fs::create_dir_all(parent)?;
                         }
-                        None => move_path(&item.repo_path, &item.home_path)?,
+                        fs::write(&item.home_path, content)?;
+                        fs::remove_file(&item.repo_path)?;
+                        let _ = fs::remove_file(&item.link_target);
                     }
-                    println!("restored {shown}");
+                    None => move_path(&item.repo_path, &item.home_path)?,
                 }
-                _ => {
-                    println!(
-                        "warning: {shown} is {} — leaving the repo copy in place",
-                        state_desc(&item.state)
-                    );
+                touched.push(item.repo_path.clone());
+                // Every layer that also served this path has to go too, or the
+                // next `link` resurrects the shadowed copy and the file the
+                // user just restored becomes a conflict.
+                for other in &item.shadowed {
+                    let _ = fs::remove_file(other);
+                    println!("  also removed {}", other.display());
+                    touched.push(other.clone());
                 }
+                println!("restored {shown}");
+            }
+            _ => {
+                println!(
+                    "warning: {shown} is {} — leaving the repo copy in place",
+                    state_desc(&item.state)
+                );
             }
         }
-        if !ctx.dry_run {
-            remove_empty_dirs(root);
-            prune_empty_ancestors(ctx, root);
+    }
+    if !ctx.dry_run {
+        for path in &touched {
+            prune_empty_ancestors(ctx, path);
             // A never-tracked path has nothing to stage; git would error on it.
             if git.is_repo()
-                && git.is_tracked(root)
-                && let Err(e) = git.add_path(root)
+                && git.is_tracked(path)
+                && let Err(e) = git.add_path(path)
             {
                 eprintln!("warning: could not stage removal: {e:#}");
+            }
+        }
+        // An inactive overlay may still provide these paths; it is left alone,
+        // but silently re-linking them on another machine would be a surprise.
+        for item in &items {
+            for layer in ctx.overlays.inactive() {
+                let other = paths::home_to_repo(ctx, &layer.root, &item.home_path)?;
+                if fs::symlink_metadata(&other).is_ok() {
+                    println!(
+                        "note: {} is still provided by {} (inactive here)",
+                        ui::tilde(ctx, &item.home_path),
+                        layer.label()
+                    );
+                }
             }
         }
     }
     Ok(0)
 }
 
-/// Best-effort removal of now-empty parent directories, stopping at the
-/// repo's home/ root (or the first non-empty directory).
+/// Best-effort removal of now-empty parent directories, stopping at the layer
+/// root that owns the path (or the first non-empty directory).
+///
+/// The stop must be the *owning* root: anchoring it at the repo would let a
+/// restore of the last file in an overlay delete the overlay directory itself.
 fn prune_empty_ancestors(ctx: &Ctx, from: &Path) {
-    let stop = ctx.repo_home();
+    let Some(stop) = ctx.overlays.layer_of(from).map(|l| l.root.clone()) else {
+        return;
+    };
     let mut cur = from.parent();
     while let Some(dir) = cur {
         if dir == stop || !dir.starts_with(&stop) || fs::remove_dir(dir).is_err() {

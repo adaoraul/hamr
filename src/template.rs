@@ -21,14 +21,18 @@ pub fn strip_tmpl(path: &Path) -> PathBuf {
     path.with_extension("")
 }
 
-/// Where a template's rendered output lives: `.rendered/<rel path minus .tmpl>`.
-pub fn rendered_path(ctx: &Ctx, repo_tmpl: &Path) -> Result<PathBuf> {
-    let rel = strip_tmpl(repo_tmpl);
-    let rel = rel.strip_prefix(ctx.repo_home()).with_context(|| {
+/// Where a template's rendered output lives: `.rendered/<$HOME-relative path>`.
+///
+/// Keyed on the destination, not the repo path, so a template in the base and
+/// one in an overlay that serve the same $HOME path render to the same file.
+/// Only the winning candidate ever becomes a link item, so only the winner
+/// writes it — the collision is by construction, not a race.
+pub fn rendered_path(ctx: &Ctx, home_path: &Path) -> Result<PathBuf> {
+    let rel = home_path.strip_prefix(&ctx.home).with_context(|| {
         format!(
             "{} is not under {}",
-            repo_tmpl.display(),
-            ctx.repo_home().display()
+            home_path.display(),
+            ctx.home.display()
         )
     })?;
     Ok(ctx.rendered_dir().join(rel))
@@ -69,8 +73,13 @@ pub fn render(src: &str, vars: &BTreeMap<String, String>) -> (String, Vec<String
     (out, missing.into_iter().collect())
 }
 
-/// Parse `hamr.vars`: `key = "value"` per line, `#` comments, quotes optional.
-pub fn parse_vars(content: &str) -> Result<BTreeMap<String, String>> {
+/// Reserved prefix for values hamr supplies itself. `valid_key` forbids dots,
+/// so a prefix is the only way to carve out a namespace.
+pub const BUILTIN_PREFIX: &str = "hamr_";
+
+/// Parse a vars file: `key = "value"` per line, `#` comments, quotes optional.
+/// `src` names the file in error messages.
+pub fn parse_vars(content: &str, src: &str) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for (n, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -78,11 +87,11 @@ pub fn parse_vars(content: &str) -> Result<BTreeMap<String, String>> {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            bail!("hamr.vars line {}: expected `key = \"value\"`", n + 1);
+            bail!("{src} line {}: expected `key = \"value\"`", n + 1);
         };
         let k = k.trim();
         if !valid_key(k) {
-            bail!("hamr.vars line {}: invalid key {k:?}", n + 1);
+            bail!("{src} line {}: invalid key {k:?}", n + 1);
         }
         let v = v.trim();
         let v = v
@@ -94,13 +103,97 @@ pub fn parse_vars(content: &str) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-/// Missing vars file is fine (no templates may be in use, or first run).
-pub fn load_vars(ctx: &Ctx) -> Result<BTreeMap<String, String>> {
-    match fs::read_to_string(ctx.vars_file()) {
-        Ok(s) => parse_vars(&s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", ctx.vars_file().display())),
+/// Same, but refusing the reserved namespace. Rejecting loudly beats letting
+/// the built-in silently win at merge time, which would be unexplainable.
+pub fn parse_user_vars(content: &str, src: &str) -> Result<BTreeMap<String, String>> {
+    let map = parse_vars(content, src)?;
+    if let Some(k) = map.keys().find(|k| k.starts_with(BUILTIN_PREFIX)) {
+        bail!("{src}: {k:?} is reserved — keys starting with `{BUILTIN_PREFIX}` are set by hamr");
     }
+    Ok(map)
+}
+
+/// Values hamr always provides. Always present, so they can never show up as
+/// a missing var and never reach the interactive prompt.
+pub fn builtin_vars(ctx: &Ctx) -> BTreeMap<String, String> {
+    let f = &ctx.facts;
+    let tags = ctx
+        .overlays
+        .tags()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        ("hamr_os", f.os.clone()),
+        // Falls back to the OS so `{{hamr_distro}}` is never empty on a system
+        // without /etc/os-release.
+        (
+            "hamr_distro",
+            f.distro_id.clone().unwrap_or_else(|| f.os.clone()),
+        ),
+        ("hamr_distro_like", f.distro_like.join(" ")),
+        ("hamr_hostname", f.hostname.clone().unwrap_or_default()),
+        ("hamr_arch", f.arch.clone()),
+        ("hamr_home", ctx.home.display().to_string()),
+        ("hamr_repo", ctx.repo.display().to_string()),
+        ("hamr_tags", tags),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+/// Which layer supplied a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarOrigin {
+    File(PathBuf),
+    Builtin,
+}
+
+/// The merged variables plus enough provenance to explain them.
+#[derive(Debug, Clone, Default)]
+pub struct VarSet {
+    pub vars: BTreeMap<String, String>,
+    pub origin: BTreeMap<String, VarOrigin>,
+    /// Files that existed, in load order, with how many keys each defined.
+    pub loaded: Vec<(PathBuf, usize)>,
+}
+
+/// Load and merge every var layer, least specific first. A missing file is
+/// fine — most repos have only some of them.
+pub fn load_var_set(ctx: &Ctx) -> Result<VarSet> {
+    let mut set = VarSet::default();
+    for path in ctx.var_files() {
+        let content = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let map = parse_user_vars(&content, &label)?;
+        set.loaded.push((path.clone(), map.len()));
+        for (k, v) in map {
+            set.origin.insert(k.clone(), VarOrigin::File(path.clone()));
+            set.vars.insert(k, v);
+        }
+    }
+    // Built-ins land last and cannot be shadowed; `parse_user_vars` already
+    // refused any file that tried.
+    for (k, v) in builtin_vars(ctx) {
+        set.origin.insert(k.clone(), VarOrigin::Builtin);
+        set.vars.insert(k, v);
+    }
+    Ok(set)
+}
+
+/// The merged values alone. Keeping this signature means the scan needs no
+/// changes for layered vars; only the reporting commands want the provenance.
+pub fn load_vars(ctx: &Ctx) -> Result<BTreeMap<String, String>> {
+    Ok(load_var_set(ctx)?.vars)
 }
 
 /// Append newly-collected values, creating the file (with a header) if needed.
@@ -160,15 +253,33 @@ mod tests {
 
     #[test]
     fn parses_vars_with_and_without_quotes() {
-        let m = parse_vars("# comment\nname = \"Ada L\"\ncity = turin\n\n").unwrap();
+        let m = parse_vars("# comment\nname = \"Ada L\"\ncity = turin\n\n", "hamr.vars").unwrap();
         assert_eq!(m["name"], "Ada L");
         assert_eq!(m["city"], "turin");
     }
 
     #[test]
     fn rejects_malformed_vars() {
-        assert!(parse_vars("no equals sign").is_err());
-        assert!(parse_vars("bad key = \"x\"").is_err());
+        assert!(parse_vars("no equals sign", "hamr.vars").is_err());
+        assert!(parse_vars("bad key = \"x\"", "hamr.vars").is_err());
+    }
+
+    /// Errors have to name the file they came from now that several are read.
+    #[test]
+    fn parse_errors_name_their_source() {
+        let err = parse_vars("oops", "vars/macos.vars")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vars/macos.vars line 1"), "got {err:?}");
+    }
+
+    #[test]
+    fn user_files_cannot_define_builtin_keys() {
+        let err = parse_user_vars("hamr_os = \"plan9\"\n", "hamr.vars")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reserved"), "got {err:?}");
+        assert!(parse_user_vars("normal = \"x\"\n", "hamr.vars").is_ok());
     }
 
     #[test]

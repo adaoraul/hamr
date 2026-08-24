@@ -11,6 +11,7 @@ fn hamr(home: &Path, repo: &Path) -> Command {
     let mut cmd = Command::cargo_bin("hamr").unwrap();
     cmd.env("HOME", home)
         .env_remove("HAMR_REPO")
+        .env_remove("HAMR_PROFILE")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_AUTHOR_NAME", "test")

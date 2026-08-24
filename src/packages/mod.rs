@@ -3,7 +3,9 @@
 pub mod arch;
 pub mod brew;
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
@@ -29,7 +31,16 @@ pub fn parse_package_list(content: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn detect() -> Result<Box<dyn PackageManager>> {
+/// Pick a package manager, letting the machine's tags break ties.
+///
+/// Probing `PATH` alone is only coincidentally right: Homebrew also runs on
+/// Linux, so a `macos` tag is better evidence than binary order.
+pub fn detect(ctx: &Ctx) -> Result<Box<dyn PackageManager>> {
+    if ctx.overlays.is_active("macos")
+        && let Some(pm) = brew::detect()
+    {
+        return Ok(Box::new(pm));
+    }
     if let Some(pm) = arch::detect() {
         return Ok(Box::new(pm));
     }
@@ -37,6 +48,30 @@ pub fn detect() -> Result<Box<dyn PackageManager>> {
         return Ok(Box::new(pm));
     }
     bail!("no supported package manager found (looked for paru, yay, pacman, brew)")
+}
+
+/// Every package list that applies here, unioned in tag order and deduped.
+///
+/// Union rather than override: a package list is inherently additive and there
+/// is no way to express "unset", so a more specific file shadowing a shared one
+/// would be a trap. Returns the packages and the files that actually existed.
+pub fn load_package_list(ctx: &Ctx) -> (Vec<String>, Vec<(PathBuf, usize)>) {
+    let mut pkgs: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::new();
+    for path in ctx.package_files() {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let list = parse_package_list(&content);
+        files.push((path, list.len()));
+        for p in list {
+            if seen.insert(p.clone()) {
+                pkgs.push(p);
+            }
+        }
+    }
+    (pkgs, files)
 }
 
 fn find_in_path(bin: &str) -> bool {
@@ -47,17 +82,32 @@ fn find_in_path(bin: &str) -> bool {
 }
 
 pub fn cmd_install(ctx: &Ctx) -> Result<u8> {
-    let file = ctx.package_file();
-    let Ok(content) = fs::read_to_string(&file) else {
-        println!("no package list at {} — nothing to install", file.display());
-        return Ok(0);
-    };
-    let pkgs = parse_package_list(&content);
-    if pkgs.is_empty() {
-        println!("package list {} is empty", file.display());
+    let (pkgs, files) = load_package_list(ctx);
+    if files.is_empty() {
+        // List the paths we looked at: with per-tag lists, "no package list"
+        // on its own leaves the user guessing which name we expected.
+        println!("no package list found — looked for:");
+        for path in ctx.package_files() {
+            println!("  {}", path.display());
+        }
         return Ok(0);
     }
-    let pm = detect()?;
+    if pkgs.is_empty() {
+        println!("package list is empty");
+        return Ok(0);
+    }
+    if files.len() > 1 {
+        let listed = files
+            .iter()
+            .map(|(p, n)| {
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                format!("{name} ({n})")
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        println!("{listed} -> {} unique package(s)", pkgs.len());
+    }
+    let pm = detect(ctx)?;
     install_missing(ctx, &*pm, &pkgs)
 }
 

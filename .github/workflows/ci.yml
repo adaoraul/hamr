@@ -30,7 +30,14 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
-    runs-on: ubuntu-latest
+    # Tag resolution is pure, so overlay behavior is covered on both runners.
+    # What only macOS can catch: the `hostname` binary's output, the absent
+    # /etc/os-release path, and APFS case-insensitivity and symlink semantics.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

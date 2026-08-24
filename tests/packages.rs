@@ -39,10 +39,11 @@ impl PackageManager for MockPm {
 
 fn ctx(dry_run: bool) -> Ctx {
     Ctx {
-        home: Path::new("/nonexistent").into(),
-        repo: Path::new("/nonexistent/.dotfiles").into(),
         dry_run,
-        assume_yes: true,
+        ..Ctx::new(
+            Path::new("/nonexistent").into(),
+            Path::new("/nonexistent/.dotfiles").into(),
+        )
     }
 }
 

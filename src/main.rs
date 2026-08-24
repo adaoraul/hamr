@@ -4,7 +4,7 @@ use clap::Parser;
 
 use hamr::cli::{Cli, Command};
 use hamr::ctx::Ctx;
-use hamr::{linker, packages, repo, status};
+use hamr::{linker, packages, profile, repo, status};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -21,7 +21,7 @@ fn run(cli: &Cli) -> anyhow::Result<u8> {
     let ctx = Ctx::from_cli(cli)?;
     match &cli.command {
         Command::Init { remote } => repo::cmd_init(&ctx, remote.as_deref()),
-        Command::Add { paths } => linker::cmd_add(&ctx, paths),
+        Command::Add { paths, for_tag } => linker::cmd_add(&ctx, paths, for_tag.as_deref()),
         Command::Restore { paths } => linker::cmd_restore(&ctx, paths),
         Command::Link { paths, force } => linker::cmd_link(&ctx, paths, *force),
         Command::Unlink { paths } => linker::cmd_unlink(&ctx, paths),
@@ -32,5 +32,6 @@ fn run(cli: &Cli) -> anyhow::Result<u8> {
             packages,
         } => repo::cmd_sync(&ctx, *no_commit, *no_push, *packages),
         Command::Install => packages::cmd_install(&ctx),
+        Command::Profile { add, rm } => profile::cmd_profile(&ctx, add, rm),
     }
 }

@@ -24,6 +24,14 @@ pub struct Cli {
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
 
+    /// Use exactly these tags instead of detecting them [env: HAMR_PROFILE]
+    #[arg(long, global = true, value_name = "TAGS", value_delimiter = ',')]
+    pub profile: Option<Vec<String>>,
+
+    /// Add an extra tag on top of the detected ones (repeatable)
+    #[arg(long = "tag", global = true, value_name = "TAG")]
+    pub tags: Vec<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -42,6 +50,10 @@ pub enum Command {
         /// Files or directories under $HOME (relative paths resolve against the cwd)
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+
+        /// Place them in the home.<tag>/ overlay instead of the shared home/
+        #[arg(long = "for", value_name = "TAG")]
+        for_tag: Option<String>,
     },
 
     /// Move files out of the repo back into $HOME as regular files
@@ -92,4 +104,15 @@ pub enum Command {
 
     /// Install packages from the repo's package list
     Install,
+
+    /// Show this machine's tags, overlays, var files and package lists
+    Profile {
+        /// Pin an extra tag for this machine only (repeatable)
+        #[arg(long = "add", value_name = "TAG")]
+        add: Vec<String>,
+
+        /// Unpin a tag (repeatable)
+        #[arg(long = "rm", value_name = "TAG")]
+        rm: Vec<String>,
+    },
 }

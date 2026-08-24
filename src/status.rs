@@ -3,10 +3,15 @@ use anyhow::Result;
 use crate::ctx::Ctx;
 use crate::git::Git;
 use crate::linker::{self, LinkState};
+use crate::profile;
 use crate::ui;
 
 pub fn cmd_status(ctx: &Ctx, fetch: bool) -> Result<u8> {
     let mut attention = false;
+
+    if let Some(line) = profile::summary_line(ctx) {
+        println!("{line}");
+    }
 
     let items = linker::scan(ctx, &[])?;
     let ok = items
@@ -20,6 +25,14 @@ pub fn cmd_status(ctx: &Ctx, fetch: bool) -> Result<u8> {
             println!(
                 "  {:<20} {}",
                 linker::state_desc(&item.state),
+                ui::tilde(ctx, &item.home_path)
+            );
+        }
+        // Which layer won matters when a file behaves differently per machine.
+        if let Some(tag) = &item.tag {
+            println!(
+                "  {:<20} {} (from home.{tag}/)",
+                "overlay",
                 ui::tilde(ctx, &item.home_path)
             );
         }

@@ -12,12 +12,7 @@ fn test_ctx(tmp: &Path) -> Ctx {
     let repo = tmp.join("dotfiles");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(repo.join("home")).unwrap();
-    Ctx {
-        home,
-        repo,
-        dry_run: false,
-        assume_yes: true,
-    }
+    Ctx::new(home, repo)
 }
 
 fn seed(ctx: &Ctx, rel: &str, content: &str) -> PathBuf {
@@ -170,6 +165,8 @@ fn plan_decision_table() {
         link_target: PathBuf::from("/r/home/.x"),
         state,
         render: None,
+        tag: None,
+        shadowed: vec![],
     };
     let states = [
         (LinkState::Ok, Action::Noop, Action::Noop),

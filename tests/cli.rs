@@ -10,6 +10,7 @@ fn hamr(home: &Path, repo: &Path) -> Command {
     let mut cmd = Command::cargo_bin("hamr").unwrap();
     cmd.env("HOME", home)
         .env_remove("HAMR_REPO")
+        .env_remove("HAMR_PROFILE")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_AUTHOR_NAME", "test")
@@ -34,7 +35,7 @@ fn init_add_link_status_happy_path() {
     assert!(repo.join("packages.txt").is_file());
     assert_eq!(
         fs::read_to_string(repo.join(".gitignore")).unwrap(),
-        "/backups/\n/.rendered/\n/hamr.vars\n"
+        "/backups/\n/.rendered/\n/hamr.vars\n/hamr.profile\n"
     );
 
     // Second init is an idempotent no-op.

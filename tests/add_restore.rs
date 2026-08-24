@@ -12,12 +12,7 @@ fn test_ctx(tmp: &Path) -> Ctx {
     let repo = tmp.join("dotfiles");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(repo.join("home")).unwrap();
-    Ctx {
-        home,
-        repo,
-        dry_run: false,
-        assume_yes: true,
-    }
+    Ctx::new(home, repo)
 }
 
 #[test]
@@ -28,7 +23,7 @@ fn add_moves_file_into_repo_and_links_back() {
     fs::create_dir_all(orig.parent().unwrap()).unwrap();
     fs::write(&orig, "font_size 12\n").unwrap();
 
-    linker::cmd_add(&ctx, std::slice::from_ref(&orig)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&orig), None).unwrap();
 
     let repo_file = ctx.repo_home().join(".config/kitty/kitty.conf");
     assert!(repo_file.is_file());
@@ -51,7 +46,7 @@ fn add_directory_links_each_file() {
     fs::write(dir.join("config.fish"), "a\n").unwrap();
     fs::write(dir.join("functions/greet.fish"), "b\n").unwrap();
 
-    linker::cmd_add(&ctx, std::slice::from_ref(&dir)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&dir), None).unwrap();
 
     // The home dir is a real directory containing file-level links.
     assert!(!fs::symlink_metadata(&dir).unwrap().file_type().is_symlink());
@@ -75,13 +70,13 @@ fn add_is_idempotent_and_rejects_foreign_symlinks() {
     let ctx = test_ctx(tmp.path());
     let orig = ctx.home.join(".npmrc");
     fs::write(&orig, "x\n").unwrap();
-    linker::cmd_add(&ctx, std::slice::from_ref(&orig)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&orig), None).unwrap();
     // Adding again is a no-op, not an error.
-    linker::cmd_add(&ctx, std::slice::from_ref(&orig)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&orig), None).unwrap();
 
     let foreign = ctx.home.join(".foreign");
     std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &foreign).unwrap();
-    assert!(linker::cmd_add(&ctx, &[foreign]).is_err());
+    assert!(linker::cmd_add(&ctx, &[foreign], None).is_err());
 }
 
 #[test]
@@ -92,7 +87,7 @@ fn restore_round_trips_a_managed_file() {
     fs::create_dir_all(orig.parent().unwrap()).unwrap();
     fs::write(&orig, "vim.o.number = true\n").unwrap();
 
-    linker::cmd_add(&ctx, std::slice::from_ref(&orig)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&orig), None).unwrap();
     linker::cmd_restore(&ctx, std::slice::from_ref(&orig)).unwrap();
 
     // Back to a regular file with the same content; gone from the repo.
@@ -110,7 +105,7 @@ fn restore_accepts_repo_side_paths_too() {
     let ctx = test_ctx(tmp.path());
     let orig = ctx.home.join(".wgetrc");
     fs::write(&orig, "quota = 10m\n").unwrap();
-    linker::cmd_add(&ctx, std::slice::from_ref(&orig)).unwrap();
+    linker::cmd_add(&ctx, std::slice::from_ref(&orig), None).unwrap();
 
     let repo_side = ctx.repo_home().join(".wgetrc");
     linker::cmd_restore(&ctx, std::slice::from_ref(&repo_side)).unwrap();
