@@ -43,7 +43,6 @@ fn init_fresh(ctx: &Ctx) -> Result<u8> {
     }
     fs::create_dir_all(ctx.repo_home())
         .with_context(|| format!("creating {}", ctx.repo_home().display()))?;
-    fs::create_dir_all(ctx.repo.join("packages"))?;
     fs::write(
         ctx.repo.join(".gitignore"),
         "/backups/\n/.rendered/\n/hamr.vars\n",
@@ -54,7 +53,7 @@ fn init_fresh(ctx: &Ctx) -> Result<u8> {
     )?;
     fs::write(
         ctx.repo.join("README.md"),
-        "# dotfiles\n\nManaged with hamr. `home/` mirrors $HOME; `packages/` lists packages to install.\n",
+        "# dotfiles\n\nManaged with hamr. `home/` mirrors $HOME; `packages.txt` lists packages to install.\n",
     )?;
     // git doesn't track empty directories; keep home/ present on fresh clones.
     fs::write(ctx.repo_home().join(".gitkeep"), "")?;

@@ -31,7 +31,7 @@ fn init_add_link_status_happy_path() {
     hamr(&home, &repo).arg("init").assert().success();
     assert!(repo.join(".git").exists());
     assert!(repo.join("home").is_dir());
-    assert!(repo.join("packages/arch.txt").is_file());
+    assert!(repo.join("packages.txt").is_file());
     assert_eq!(
         fs::read_to_string(repo.join(".gitignore")).unwrap(),
         "/backups/\n/.rendered/\n/hamr.vars\n"

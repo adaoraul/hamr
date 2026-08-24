@@ -57,6 +57,6 @@ impl Ctx {
     }
 
     pub fn package_file(&self) -> PathBuf {
-        self.repo.join("packages").join("arch.txt")
+        self.repo.join("packages.txt")
     }
 }

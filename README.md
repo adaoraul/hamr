@@ -6,12 +6,19 @@ A simple stow-style dotfiles manager in Rust. Your dotfiles live in a git
 repository whose `home/` directory mirrors `$HOME`; hamr symlinks them into
 place. Because your live configs *are* the repo checkout, syncing is just
 commit → pull → push → relink. It can also install your packages from a plain
-text list (Arch/CachyOS first: paru → yay → pacman).
+text list (Arch/CachyOS first: paru → yay → pacman, then Homebrew: brew).
 
 ## Install
 
 ```sh
 cargo install --path .
+```
+
+Installs to `~/.cargo/bin/hamr`. To install somewhere else, e.g.
+`~/.local/bin`, use cargo's `--root` flag (it installs into `<root>/bin`):
+
+```sh
+cargo install --path . --root ~/.local
 ```
 
 Or grab a prebuilt Linux x86_64 binary from the [latest release](https://github.com/adaoraul/hamr/releases/latest).
@@ -31,7 +38,7 @@ On a new machine:
 
 ```sh
 hamr init --remote git@github.com:you/dotfiles.git
-hamr install                     # install packages from packages/arch.txt
+hamr install                     # install packages from packages.txt
 ```
 
 ## Commands
@@ -45,7 +52,7 @@ hamr install                     # install packages from packages/arch.txt
 | `unlink [paths]` | Remove managed symlinks (repo untouched) |
 | `status [--fetch]` | Per-file link state + git branch/dirty/ahead/behind |
 | `sync [--no-commit] [--no-push] [--packages]` | Commit → pull --rebase → push → relink (→ install) |
-| `install` | Install missing packages from `packages/arch.txt` |
+| `install` | Install missing packages from `packages.txt` |
 
 Global flags: `--repo <path>` (or `$HAMR_REPO`; default `~/.dotfiles`),
 `-n/--dry-run` (print what would happen, touch nothing), `-y/--yes` (skip
@@ -60,8 +67,7 @@ Exit codes: `0` clean, `1` error, `2` completed but something needs attention
 ~/.dotfiles/
 ├── home/              # mirrors $HOME — whatever is here is managed
 │   └── .config/...
-├── packages/
-│   └── arch.txt       # one package per line, '#' comments
+├── packages.txt       # one package per line, '#' comments
 ├── backups/           # files displaced by --force land here (gitignored)
 ├── .rendered/         # rendered templates, links point here (gitignored)
 ├── hamr.vars          # values for template placeholders (gitignored)
@@ -105,7 +111,7 @@ fill in.
   them and exits 2; `link --force` moves them into `backups/<timestamp>/`
   after showing you the list.
 - **Package installs are interactive.** hamr shows what's missing (via
-  `pacman -T`), asks once, then hands over to paru/yay/pacman with normal
-  stdio — no `--noconfirm`.
+  `pacman -T`, or `brew list --formula/--cask` on macOS), asks once, then
+  hands over to paru/yay/pacman/brew with normal stdio — no `--noconfirm`.
 - Git is driven through the `git` CLI, so your existing config, SSH agent,
   and credential helpers just work.

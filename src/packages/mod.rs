@@ -1,6 +1,7 @@
 //! Package installation from a plain text list in the repo.
 
 pub mod arch;
+pub mod brew;
 
 use std::fs;
 
@@ -32,7 +33,10 @@ pub fn detect() -> Result<Box<dyn PackageManager>> {
     if let Some(pm) = arch::detect() {
         return Ok(Box::new(pm));
     }
-    bail!("no supported package manager found (looked for paru, yay, pacman)")
+    if let Some(pm) = brew::detect() {
+        return Ok(Box::new(pm));
+    }
+    bail!("no supported package manager found (looked for paru, yay, pacman, brew)")
 }
 
 fn find_in_path(bin: &str) -> bool {
