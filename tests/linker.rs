@@ -28,7 +28,7 @@ fn link_creates_symlinks_and_is_idempotent() {
     let ctx = test_ctx(tmp.path());
     let repo_file = seed(&ctx, ".config/fish/config.fish", "set -x FOO 1\n");
 
-    let code = linker::cmd_link(&ctx, &[], false).unwrap();
+    let code = linker::cmd_link(&ctx, &[], false, false).unwrap();
     assert_eq!(code, 0);
 
     let home_file = ctx.home.join(".config/fish/config.fish");
@@ -60,7 +60,7 @@ fn conflicts_reported_without_force_and_backed_up_with_force() {
     fs::write(ctx.home.join(".zshrc"), "local version\n").unwrap();
 
     // Safe mode: conflict reported, file untouched, exit code 2.
-    let code = linker::cmd_link(&ctx, &[], false).unwrap();
+    let code = linker::cmd_link(&ctx, &[], false, false).unwrap();
     assert_eq!(code, 2);
     assert_eq!(
         fs::read_to_string(ctx.home.join(".zshrc")).unwrap(),
@@ -68,7 +68,7 @@ fn conflicts_reported_without_force_and_backed_up_with_force() {
     );
 
     // Force: file moves to backups/, link created.
-    let code = linker::cmd_link(&ctx, &[], true).unwrap();
+    let code = linker::cmd_link(&ctx, &[], true, false).unwrap();
     assert_eq!(code, 0);
     let meta = fs::symlink_metadata(ctx.home.join(".zshrc")).unwrap();
     assert!(meta.file_type().is_symlink());
@@ -97,7 +97,7 @@ fn stale_managed_links_are_fixed_without_force() {
     let items = linker::scan(&ctx, &[]).unwrap();
     assert!(matches!(items[0].state, LinkState::StaleManaged(_)));
 
-    let code = linker::cmd_link(&ctx, &[], false).unwrap();
+    let code = linker::cmd_link(&ctx, &[], false, false).unwrap();
     assert_eq!(code, 0);
     assert_eq!(
         fs::read_link(ctx.home.join(".gitconfig")).unwrap(),
@@ -115,7 +115,7 @@ fn foreign_symlinks_are_conflicts() {
 
     let items = linker::scan(&ctx, &[]).unwrap();
     assert!(matches!(items[0].state, LinkState::WrongSymlink(_)));
-    let code = linker::cmd_link(&ctx, &[], false).unwrap();
+    let code = linker::cmd_link(&ctx, &[], false, false).unwrap();
     assert_eq!(code, 2);
     // Untouched.
     assert_eq!(
@@ -133,7 +133,7 @@ fn dry_run_touches_nothing() {
     seed(&ctx, ".profile", "new\n");
     ctx.dry_run = true;
 
-    let code = linker::cmd_link(&ctx, &[], true).unwrap();
+    let code = linker::cmd_link(&ctx, &[], true, false).unwrap();
     assert_eq!(code, 0);
     // No link was created, the conflicting file is unchanged, no backups dir.
     assert!(fs::symlink_metadata(ctx.home.join(".config")).is_err());
@@ -149,7 +149,7 @@ fn unlink_removes_links_but_keeps_repo_files() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = test_ctx(tmp.path());
     let repo_file = seed(&ctx, ".bashrc", "alias ll='ls -l'\n");
-    linker::cmd_link(&ctx, &[], false).unwrap();
+    linker::cmd_link(&ctx, &[], false, false).unwrap();
     assert!(fs::symlink_metadata(ctx.home.join(".bashrc")).is_ok());
 
     linker::cmd_unlink(&ctx, &[]).unwrap();

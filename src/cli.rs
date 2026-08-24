@@ -72,6 +72,10 @@ pub enum Command {
         /// Back up conflicting files to <repo>/backups/ and link anyway
         #[arg(long)]
         force: bool,
+
+        /// Also remove managed links that nothing in the active profile provides
+        #[arg(long)]
+        prune: bool,
     },
 
     /// Remove managed symlinks from $HOME (the repo is untouched)

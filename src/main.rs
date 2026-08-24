@@ -23,7 +23,11 @@ fn run(cli: &Cli) -> anyhow::Result<u8> {
         Command::Init { remote } => repo::cmd_init(&ctx, remote.as_deref()),
         Command::Add { paths, for_tag } => linker::cmd_add(&ctx, paths, for_tag.as_deref()),
         Command::Restore { paths } => linker::cmd_restore(&ctx, paths),
-        Command::Link { paths, force } => linker::cmd_link(&ctx, paths, *force),
+        Command::Link {
+            paths,
+            force,
+            prune,
+        } => linker::cmd_link(&ctx, paths, *force, *prune),
         Command::Unlink { paths } => linker::cmd_unlink(&ctx, paths),
         Command::Status { fetch } => status::cmd_status(&ctx, *fetch),
         Command::Sync {

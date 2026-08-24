@@ -56,6 +56,21 @@ pub fn cmd_status(ctx: &Ctx, fetch: bool) -> Result<u8> {
         }
     }
 
+    // Reported, never removed here: status is read-only.
+    let orphans = linker::find_orphans(ctx, &items)?;
+    for o in &orphans {
+        attention = true;
+        println!(
+            "  {:<20} {} ({})",
+            "orphaned link",
+            ui::tilde(ctx, &o.home_path),
+            linker::orphan_desc(o)
+        );
+    }
+    if !orphans.is_empty() {
+        println!("  remove them with `hamr link --prune`");
+    }
+
     let git = Git::new(&ctx.repo);
     if git.is_repo() {
         if fetch {

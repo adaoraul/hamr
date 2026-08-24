@@ -539,7 +539,140 @@ fn live_renders(items: &[LinkItem]) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
+#[derive(Debug, Clone)]
+pub enum OrphanReason {
+    /// Still provided, but only by overlays that are inactive here.
+    InactiveOverlay(Vec<String>),
+    /// Nothing in the repo provides this path any more.
+    Gone,
+}
+
+/// A $HOME link hamr made that nothing in the active set claims.
+#[derive(Debug, Clone)]
+pub struct Orphan {
+    pub home_path: PathBuf,
+    pub target: PathBuf,
+    pub reason: OrphanReason,
+}
+
+pub fn orphan_desc(o: &Orphan) -> String {
+    match &o.reason {
+        OrphanReason::InactiveOverlay(tags) => {
+            format!("only provided by {} (inactive here)", tags.join(", "))
+        }
+        OrphanReason::Gone => "no longer in the repo".to_string(),
+    }
+}
+
+/// Links hamr created that the active set no longer accounts for.
+///
+/// Deliberately not a `LinkState`: `cmd_unlink` and `cmd_restore` both match
+/// on that enum, and a variant they didn't handle would misbehave silently
+/// with no compiler warning. A separate pass has no such failure mode.
+///
+/// `items` must be an unrestricted scan, or paths outside the narrowed set
+/// would look unmanaged and be reported as orphans.
+pub fn find_orphans(ctx: &Ctx, items: &[LinkItem]) -> Result<Vec<Orphan>> {
+    let managed: BTreeSet<&PathBuf> = items.iter().map(|i| &i.home_path).collect();
+    // Candidate destination -> the inactive overlays still providing it.
+    let mut candidates: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+
+    // 1. Inactive overlays. The dominant case: booting Linux after macOS makes
+    //    every home.macos/ path a candidate.
+    for layer in ctx.overlays.inactive() {
+        for entry in WalkDir::new(&layer.root)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let ft = entry.file_type();
+            if !((ft.is_file() || ft.is_symlink()) && entry.file_name() != ".gitkeep") {
+                continue;
+            }
+            if let Ok(home) = paths::repo_to_home_target(ctx, entry.path()) {
+                candidates.entry(home).or_default().push(layer.label());
+            }
+        }
+    }
+    // 2. Leftover rendered files, for templates deleted from the repo outright.
+    let rendered = ctx.rendered_dir();
+    for entry in WalkDir::new(&rendered).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && let Ok(rel) = entry.path().strip_prefix(&rendered)
+        {
+            candidates.entry(ctx.home.join(rel)).or_default();
+        }
+    }
+    // 3. A bounded sweep of directories we already manage. This catches a file
+    //    deleted from the repo without ever walking $HOME recursively — no
+    //    node_modules, no caches.
+    let dirs: BTreeSet<&Path> = items.iter().filter_map(|i| i.home_path.parent()).collect();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            candidates.entry(entry.path()).or_default();
+        }
+    }
+
+    let mut orphans = Vec::new();
+    for (home_path, tags) in candidates {
+        // A path the active set still claims is not an orphan even if the
+        // winning layer changed — that is an ordinary relink.
+        if managed.contains(&home_path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&home_path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&home_path) else {
+            continue;
+        };
+        if !paths::is_managed_target(ctx, &target) {
+            continue;
+        }
+        orphans.push(Orphan {
+            home_path,
+            target,
+            reason: if tags.is_empty() {
+                OrphanReason::Gone
+            } else {
+                OrphanReason::InactiveOverlay(tags)
+            },
+        });
+    }
+    Ok(orphans)
+}
+
+/// Remove orphaned links. Re-checks each path immediately before unlinking:
+/// the classification was made before a confirmation prompt, and the one thing
+/// this must never do is delete a real file.
+fn remove_orphans(ctx: &Ctx, orphans: &[Orphan]) -> Result<usize> {
+    let mut removed = 0;
+    for o in orphans {
+        match fs::symlink_metadata(&o.home_path) {
+            Ok(m) if m.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        if !ctx.dry_run {
+            fs::remove_file(&o.home_path)
+                .with_context(|| format!("removing {}", o.home_path.display()))?;
+        }
+        println!(
+            "{}unlink {}",
+            if ctx.dry_run { "would " } else { "" },
+            ui::tilde(ctx, &o.home_path)
+        );
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool, prune: bool) -> Result<u8> {
     if let Some(line) = crate::profile::summary_line(ctx) {
         println!("{line}");
     }
@@ -583,7 +716,42 @@ pub fn cmd_link(ctx: &Ctx, user_paths: &[PathBuf], force: bool) -> Result<u8> {
     prune_renders(ctx, &live);
     print_report(ctx, &report);
 
-    Ok(if report.conflicts.is_empty() { 0 } else { 2 })
+    // After apply, so a link that was just re-pointed at a different layer is
+    // already accounted for and can't be mistaken for an orphan.
+    let mut orphans = find_orphans(ctx, &all)?;
+    if !user_paths.is_empty() {
+        let wanted: Vec<PathBuf> = user_paths
+            .iter()
+            .map(|p| paths::absolutize(p))
+            .collect::<Result<_>>()?;
+        orphans.retain(|o| wanted.iter().any(|w| o.home_path.starts_with(w)));
+    }
+    let mut unresolved = !report.conflicts.is_empty();
+    if !orphans.is_empty() {
+        if prune {
+            println!("{} orphaned link(s) to remove:", orphans.len());
+            for o in &orphans {
+                println!("  {} ({})", ui::tilde(ctx, &o.home_path), orphan_desc(o));
+            }
+            if ctx.dry_run || ui::confirm(ctx, "remove these links?")? {
+                let n = remove_orphans(ctx, &orphans)?;
+                println!("{n} orphaned link(s) removed");
+            } else {
+                println!("left in place");
+                unresolved = true;
+            }
+        } else {
+            println!(
+                "{} orphaned link(s) — remove with `hamr link --prune`:",
+                orphans.len()
+            );
+            for o in &orphans {
+                println!("  {} ({})", ui::tilde(ctx, &o.home_path), orphan_desc(o));
+            }
+            unresolved = true;
+        }
+    }
+    Ok(if unresolved { 2 } else { 0 })
 }
 
 pub fn cmd_unlink(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
@@ -605,6 +773,17 @@ pub fn cmd_unlink(ctx: &Ctx, user_paths: &[PathBuf]) -> Result<u8> {
             removed += 1;
         }
     }
+    // Links from inactive overlays are hamr's too, and nothing else can reach
+    // them — without this, deactivating a tag would leave links forever.
+    let mut orphans = find_orphans(ctx, &all)?;
+    if !user_paths.is_empty() {
+        let wanted: Vec<PathBuf> = user_paths
+            .iter()
+            .map(|p| paths::absolutize(p))
+            .collect::<Result<_>>()?;
+        orphans.retain(|o| wanted.iter().any(|w| o.home_path.starts_with(w)));
+    }
+    removed += remove_orphans(ctx, &orphans)?;
     println!(
         "{removed} link(s) removed; files remain in {}",
         ctx.repo.display()

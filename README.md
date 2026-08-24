@@ -54,7 +54,7 @@ hamr install                     # install packages from packages.txt
 | `init [--remote <url>]` | Create a fresh repo, or clone one and link it |
 | `add <path>... [--for <tag>]` | Move a file/dir from `$HOME` into the repo, symlink it back, `git add` |
 | `restore <path>...` | The inverse: real file back in `$HOME`, removed from the repo |
-| `link [paths] [--force]` | Create/fix all symlinks; `--force` backs up conflicting files first |
+| `link [paths] [--force] [--prune]` | Create/fix all symlinks; `--force` backs up conflicting files first, `--prune` removes orphaned ones |
 | `unlink [paths]` | Remove managed symlinks (repo untouched) |
 | `status [--fetch]` | Per-file link state + git branch/dirty/ahead/behind |
 | `sync [--no-commit] [--no-push] [--packages]` | Commit → pull --rebase → push → relink (→ install) |
@@ -135,6 +135,13 @@ and neither needs conditional syntax:
 #   home.linux/.zsh/os.zsh, home.macos/.zsh/os.zsh
 ```
 
+### Orphaned links
+
+Because every overlay ships to every machine, a link into `home.linux/` keeps
+working after you stop being on Linux. hamr reports such links and exits 2;
+`hamr link --prune` removes them after confirming. It only ever unlinks
+symlinks it can prove it created — a real file at the same path is left alone.
+
 ## Templates (public repo, private values)
 
 Any file under `home/` ending in `.tmpl` is a template: `{{key}}`
@@ -182,7 +189,8 @@ rejected rather than silently ignored.
   explicit.
 - **Conflicts are never overwritten silently.** Plain `link`/`sync` reports
   them and exits 2; `link --force` moves them into `backups/<timestamp>/`
-  after showing you the list.
+  after showing you the list. The same applies to orphaned links: reported by
+  default, removed only under `--prune`.
 - **One destination, one owner.** Overlay resolution is keyed on the `$HOME`
   path a file will occupy, so `home/x.tmpl` and `home.macos/x` are recognized
   as competing for `~/x` rather than both trying to own it.

@@ -134,7 +134,7 @@ fn init_from_remote(ctx: &Ctx, url: &str) -> Result<u8> {
     // commit this machine's local profile.
     ensure_gitignore(ctx)?;
     // Link everything in safe mode; conflicts are reported, never overwritten.
-    linker::cmd_link(ctx, &[], false)
+    linker::cmd_link(ctx, &[], false, false)
 }
 
 /// For commit messages only. The real detection lives in `overlay`, which is
@@ -216,7 +216,9 @@ pub fn cmd_sync(ctx: &Ctx, no_commit: bool, no_push: bool, with_packages: bool) 
     }
 
     // 4. Relink in safe mode; conflicts are reported, never auto-backed-up here.
-    let code = linker::cmd_link(ctx, &[], false)?;
+    // Report-only: auto-deleting links in the middle of a sync is not the
+    // moment for it, even when a pull just deactivated an overlay.
+    let code = linker::cmd_link(ctx, &[], false, false)?;
 
     // 5. Packages, only on request (needs sudo/network).
     if with_packages {

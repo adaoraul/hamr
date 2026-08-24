@@ -322,6 +322,121 @@ fn restore_removes_shadowed_copies_too() {
     );
 }
 
+/// Deactivating a tag used to be a silent no-op: the overlay stays in the
+/// working tree on every machine, so its links keep resolving and nothing
+/// could remove them.
+#[test]
+fn deactivating_a_tag_orphans_its_links() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home.linux/.only-linux"), "x\n");
+    hamr(&home, &repo, "linux").arg("link").assert().success();
+    assert!(home.join(".only-linux").exists());
+
+    // Same repo, different machine.
+    hamr(&home, &repo, "macos")
+        .arg("link")
+        .assert()
+        .code(2)
+        .stdout(contains("orphaned link").and(contains("home.linux/")));
+    assert!(home.join(".only-linux").exists(), "reported, not removed");
+
+    hamr(&home, &repo, "macos")
+        .arg("link")
+        .arg("--prune")
+        .assert()
+        .success();
+    assert!(!home.join(".only-linux").exists());
+    // The repo copy is never touched — the other machine still needs it.
+    assert!(repo.join("home.linux/.only-linux").is_file());
+}
+
+#[test]
+fn a_file_deleted_from_the_repo_is_orphaned() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home/.gone"), "x\n");
+    write(&repo.join("home/.stays"), "y\n");
+    hamr(&home, &repo, "linux").arg("link").assert().success();
+
+    fs::remove_file(repo.join("home/.gone")).unwrap();
+    hamr(&home, &repo, "linux")
+        .arg("link")
+        .arg("--prune")
+        .assert()
+        .success();
+
+    assert!(!home.join(".gone").exists());
+    assert!(home.join(".stays").exists());
+}
+
+/// The one thing pruning must never do.
+#[test]
+fn prune_never_deletes_a_real_file() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home.macos/.conf"), "mac\n");
+    // A real file sits exactly where the inactive overlay would link.
+    fs::write(home.join(".conf"), "precious\n").unwrap();
+
+    hamr(&home, &repo, "linux")
+        .arg("link")
+        .arg("--prune")
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(home.join(".conf")).unwrap(),
+        "precious\n"
+    );
+    assert!(
+        !fs::symlink_metadata(home.join(".conf"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// A foreign symlink at a candidate path is not ours to remove either.
+#[test]
+fn prune_never_touches_a_foreign_symlink() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home.macos/.conf"), "mac\n");
+    let elsewhere = home.join("elsewhere.txt");
+    fs::write(&elsewhere, "other\n").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join(".conf")).unwrap();
+
+    hamr(&home, &repo, "linux")
+        .arg("link")
+        .arg("--prune")
+        .assert()
+        .success();
+
+    assert_eq!(fs::read_link(home.join(".conf")).unwrap(), elsewhere);
+}
+
+#[test]
+fn unlink_reaches_orphans_from_inactive_overlays() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home.linux/.only-linux"), "x\n");
+    hamr(&home, &repo, "linux").arg("link").assert().success();
+
+    // Nothing in the macos profile's active set claims this path, so plain
+    // `unlink` has to reach it or it can never be cleaned up.
+    hamr(&home, &repo, "macos").arg("unlink").assert().success();
+    assert!(!home.join(".only-linux").exists());
+}
+
+#[test]
+fn status_reports_orphans_and_exits_2() {
+    let (_tmp, home, repo) = setup("linux");
+    write(&repo.join("home.linux/.only-linux"), "x\n");
+    hamr(&home, &repo, "linux").arg("link").assert().success();
+
+    hamr(&home, &repo, "macos")
+        .arg("status")
+        .assert()
+        .code(2)
+        .stdout(contains("orphaned link"));
+}
+
 #[test]
 fn profile_reports_inactive_overlays() {
     let (_tmp, home, repo) = setup("linux");
