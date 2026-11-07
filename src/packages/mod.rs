@@ -2,12 +2,13 @@
 
 pub mod arch;
 pub mod brew;
+pub mod nix;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::ctx::Ctx;
 use crate::ui;
@@ -18,6 +19,11 @@ pub trait PackageManager {
     fn missing(&self, pkgs: &[String]) -> Result<Vec<String>>;
     /// Install with inherited stdio — the manager handles its own prompts.
     fn install(&self, pkgs: &[String]) -> Result<()>;
+    /// True when packages come from a system configuration (NixOS) rather than a
+    /// command: hamr then reports what is missing instead of installing it.
+    fn declarative(&self) -> bool {
+        false
+    }
 }
 
 /// One package per line; `#` starts a comment (full-line or trailing).
@@ -41,13 +47,21 @@ pub fn detect(ctx: &Ctx) -> Result<Box<dyn PackageManager>> {
     {
         return Ok(Box::new(pm));
     }
+    // Tag-gated like brew: `nix-store` also exists on machines that use Nix next to a
+    // real package manager.
+    if ctx.overlays.is_active("nixos") {
+        let pm = nix::detect().context("`nix-store` not found on a nixos machine")?;
+        return Ok(Box::new(pm));
+    }
     if let Some(pm) = arch::detect() {
         return Ok(Box::new(pm));
     }
     if let Some(pm) = brew::detect() {
         return Ok(Box::new(pm));
     }
-    bail!("no supported package manager found (looked for paru, yay, pacman, brew)")
+    bail!(
+        "no supported package manager found (looked for paru, yay, pacman, brew; nix on a nixos machine)"
+    )
 }
 
 /// Every package list that applies here, unioned in tag order and deduped.
@@ -117,6 +131,19 @@ pub fn install_missing(ctx: &Ctx, pm: &dyn PackageManager, pkgs: &[String]) -> R
     if missing.is_empty() {
         println!("all {} package(s) already installed", pkgs.len());
         return Ok(0);
+    }
+    if pm.declarative() {
+        // Nothing to run, and "install now?" would be a lie. Exit 2: needs attention.
+        println!(
+            "{} package(s) not found in the {} profiles:",
+            missing.len(),
+            pm.name()
+        );
+        for p in &missing {
+            println!("  {p}");
+        }
+        println!("add them to your system configuration and rebuild (or drop them from the list)");
+        return Ok(2);
     }
     println!("{} package(s) to install via {}:", missing.len(), pm.name());
     for p in &missing {

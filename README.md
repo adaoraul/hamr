@@ -6,7 +6,8 @@ A simple stow-style dotfiles manager in Rust. Your dotfiles live in a git
 repository whose `home/` directory mirrors `$HOME`; hamr symlinks them into
 place. Because your live configs *are* the repo checkout, syncing is just
 commit → pull → push → relink. It can also install your packages from a plain
-text list (Arch/CachyOS first: paru → yay → pacman, then Homebrew: brew).
+text list (Arch/CachyOS first: paru → yay → pacman, then Homebrew: brew). On
+NixOS it reports which packages the system lacks instead.
 
 One repo can serve several machines. hamr detects what the current machine
 *is* — Linux or macOS, its distro, its hostname — and layers `home.<tag>/`
@@ -199,5 +200,12 @@ rejected rather than silently ignored.
 - **Package installs are interactive.** hamr shows what's missing (via
   `pacman -T`, or `brew list --formula/--cask` on macOS), asks once, then
   hands over to paru/yay/pacman/brew with normal stdio — no `--noconfirm`.
+- **On NixOS, `install` only reports.** With the `nixos` tag active, packages
+  belong to the system configuration, so hamr compares the list against the
+  system, user and `nix profile` packages (by package name, or a program of that
+  name on `PATH`) and prints what is missing. It installs nothing and exits 2, so
+  `sync --packages` flags it too. Names that differ between nixpkgs and the
+  other platforms' lists (`python`, `tree-sitter-cli`, ...) show up as missing:
+  keep those out of the shared `packages.txt`, as with any per-platform name.
 - Git is driven through the `git` CLI, so your existing config, SSH agent,
   and credential helpers just work.

@@ -9,6 +9,7 @@ use hamr::packages::{self, PackageManager};
 struct MockPm {
     installed: Vec<String>,
     install_calls: RefCell<Vec<Vec<String>>>,
+    declarative: bool,
 }
 
 impl MockPm {
@@ -16,6 +17,15 @@ impl MockPm {
         MockPm {
             installed: installed.iter().map(|s| s.to_string()).collect(),
             install_calls: RefCell::new(vec![]),
+            declarative: false,
+        }
+    }
+
+    /// Like NixOS: packages come from a configuration, never from a command.
+    fn declarative(installed: &[&str]) -> Self {
+        MockPm {
+            declarative: true,
+            ..Self::new(installed)
         }
     }
 }
@@ -34,6 +44,9 @@ impl PackageManager for MockPm {
     fn install(&self, pkgs: &[String]) -> anyhow::Result<()> {
         self.install_calls.borrow_mut().push(pkgs.to_vec());
         Ok(())
+    }
+    fn declarative(&self) -> bool {
+        self.declarative
     }
 }
 
@@ -66,6 +79,22 @@ fn all_installed_means_no_install_call() {
     let code = packages::install_missing(&ctx(false), &pm, &pkgs(&["git"])).unwrap();
     assert_eq!(code, 0);
     assert!(pm.install_calls.borrow().is_empty());
+}
+
+#[test]
+fn declarative_manager_reports_missing_and_never_installs() {
+    let pm = MockPm::declarative(&["git"]);
+    // Not even without --dry-run, and with no prompt: it exits 2 (needs attention)
+    let code = packages::install_missing(&ctx(false), &pm, &pkgs(&["git", "htop"])).unwrap();
+    assert_eq!(code, 2);
+    assert!(pm.install_calls.borrow().is_empty());
+}
+
+#[test]
+fn declarative_manager_with_nothing_missing_is_clean() {
+    let pm = MockPm::declarative(&["git"]);
+    let code = packages::install_missing(&ctx(false), &pm, &pkgs(&["git"])).unwrap();
+    assert_eq!(code, 0);
 }
 
 #[test]
